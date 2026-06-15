@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+# stay-awake — CLI to keep your Mac awake (Amphetamine-style)
+set -euo pipefail
+
+readonly APP_NAME="stay-awake"
+readonly VERSION="1.4.0"
+readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/stay-awake"
+readonly PID_FILE="$STATE_DIR/caffeinate.pid"
+readonly LOG_FILE="$STATE_DIR/stay-awake.log"
+
+usage() {
+  cat <<'EOF'
+stay-awake — keep your Mac from sleeping (Amphetamine-style)
+
+Usage:
+  stay-awake start [options]   Begin keeping the Mac awake
+  stay-awake stop              Stop the background session
+  stay-awake status            Show whether a session is active
+  stay-awake toggle            Start if stopped, stop if running
+
+Options (start):
+  -l, --liddown      Also set pmset disablesleep (needs sudo; strongest lid-closed mode)
+  -r, --remotemode   Remote headless: --liddown + tailscale + brightness + fans (see summary line)
+  -t, --time SECS    Auto-stop after SECS seconds
+  -q, --quiet        Less output
+
+Examples:
+  stay-awake start
+  stay-awake start --liddown
+  stay-awake start --remotemode
+  stay-awake start -t 3600
+  stay-awake stop
+
+Notes:
+  • "start" uses macOS caffeinate with display, idle, disk, and AC sleep blocked.
+  • Closing the lid may still sleep the machine unless you use --liddown or
+    are in clamshell mode (external display + power + peripherals).
+  • --liddown runs: sudo pmset -a disablesleep 1 (reverted on stop).
+  • --remotemode enables liddown, runs tailscale up, brightness 0 when possible, max fans when
+    only-fans/smc exist. Prints a factual summary of what succeeded. Does not lock the screen.
+    Does not run tailscale down on stop. See README.
+
+Install (optional):
+  ln -sf "$(pwd)/bin/stay-awake" /usr/local/bin/stay-awake
+EOF
+}
+
+log() {
+  [[ "${QUIET:-0}" == 1 ]] && return 0
+  echo "[$APP_NAME] $*"
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR"
+}
+
+# --- Remote mode (Tailscale + display + fans) --------------------------------
+
+remotemode_log() {
+  [[ "${QUIET:-0}" == 1 ]] && return 0
+  echo "[$APP_NAME:remotemode] $*"
+}
+
+remotemode_warn() {
+  echo "[$APP_NAME:remotemode] Warning: $*" >&2
+}
+
+remotemode_save_brightness() {
+  command -v brightness >/dev/null 2>&1 || return 1
+  brightness -l 2>/dev/null >"$STATE_DIR/brightness.saved" || return 1
+}
+
+remotemode_restore_brightness() {
+  [[ -f "$STATE_DIR/brightness.saved" ]] || return 0
+  command -v brightness >/dev/null 2>&1 || return 0
+
+  local line value
+  while IFS= read -r line; do
+    if [[ "$line" =~ brightness[[:space:]]+([0-9.]+) ]]; then
+      value="${BASH_REMATCH[1]}"
+      brightness "$value" 2>/dev/null && remotemode_log "Restored brightness to $value"
+      rm -f "$STATE_DIR/brightness.saved"
+      return 0
+    fi
+  done <"$STATE_DIR/brightness.saved"
+  rm -f "$STATE_DIR/brightness.saved"
+}
+
+remotemode_display_off() {
+  if ! command -v brightness >/dev/null 2>&1; then
+    remotemode_warn "brightness CLI not found — display left as-is (won't lock screen)."
+    remotemode_warn "Install for zero brightness: brew install brightness"
+    return 0
+  fi
+
+  if ! remotemode_save_brightness; then
+    remotemode_warn "Could not save current brightness."
+  fi
+
+  if brightness 0 2>/dev/null; then
+    echo "brightness" >"$STATE_DIR/display-method"
+    remotemode_log "Brightness set to 0 (screen stays unlocked)."
+  else
+    remotemode_warn "brightness 0 failed — display left unchanged."
+  fi
+  return 0
+}
+
+remotemode_display_restore() {
+  [[ -f "$STATE_DIR/display-method" ]] || return 0
+  remotemode_restore_brightness
+  rm -f "$STATE_DIR/display-method"
+}
+
+remotemode_tailscale_bin() {
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+    return 0
+  fi
+  local app_bin="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+  if [[ -x "$app_bin" ]]; then
+    printf '%s' "$app_bin"
+    return 0
+  fi
+  return 1
+}
+
+remotemode_tailscale_up() {
+  local bin
+  if ! bin=$(remotemode_tailscale_bin); then
+    remotemode_warn "tailscale not found — install from tailscale.com or: brew install tailscale"
+    return 0
+  fi
+
+  if "$bin" up; then
+    touch "$STATE_DIR/tailscale-up-ok"
+    remotemode_log "Tailscale is up ($(basename "$bin"))."
+  else
+    rm -f "$STATE_DIR/tailscale-up-ok"
+    remotemode_warn "tailscale up exited non-zero — may already be connected or need: $bin login"
+  fi
+  return 0
+}
+
+remotemode_fan_count_smc() {
+  local raw
+  raw=$(smc -r FNum 2>/dev/null | grep -oE '0x[0-9a-fA-F]+' | head -1) || return 1
+  printf '%d' "$raw"
+}
+
+remotemode_smc_hex_to_rpm() {
+  local hex="$1"
+  printf '%d' $((16#${hex#0x} >> 2))
+}
+
+remotemode_rpm_to_smc_hex() {
+  local rpm="$1"
+  printf '0x%04x' $((rpm << 2))
+}
+
+remotemode_fan_max_smc() {
+  local n i mx_hex mx_rpm mask=0
+  n=$(remotemode_fan_count_smc) || return 1
+
+  for ((i = 0; i < n; i++)); do
+    mx_hex=$(smc -r "F${i}Mx" 2>/dev/null | awk '/F[0-9]+Mx/ {print $NF}' | tr -d ' ') || return 1
+    mx_rpm=$(remotemode_smc_hex_to_rpm "$mx_hex")
+    local tg_hex
+    tg_hex=$(remotemode_rpm_to_smc_hex "$mx_rpm" | tr '[:upper:]' '[:lower:]' | sed 's/0x//')
+    mask=$((mask | (1 << i)))
+    smc -k "F${i}Tg" -w "$tg_hex" >/dev/null 2>&1 || return 1
+    remotemode_log "Fan $i target ${mx_rpm} RPM (SMC max)."
+  done
+
+  local mask_hex
+  mask_hex=$(printf '%04x' "$mask")
+  smc -k 'FS! ' -w "$mask_hex" >/dev/null 2>&1 || return 1
+  echo smc >"$STATE_DIR/fan-method"
+  remotemode_log "SMC manual fan mode enabled (mask $mask_hex)."
+}
+
+remotemode_fans_max() {
+  if command -v only-fans >/dev/null 2>&1; then
+    if sudo only-fans on 2>/dev/null; then
+      echo only-fans >"$STATE_DIR/fan-method"
+      remotemode_log "Fans set to maximum (only-fans)."
+      return 0
+    fi
+    remotemode_warn "only-fans on failed; trying smc."
+  fi
+
+  if command -v smc >/dev/null 2>&1 && remotemode_fan_max_smc; then
+    return 0
+  fi
+
+  remotemode_warn "Neither only-fans nor smc available — leaving fans on system control."
+  remotemode_warn "Apple Silicon: https://github.com/ryanshahine/only-fans • Intel: smc CLI"
+  return 0
+}
+
+remotemode_fans_restore() {
+  [[ -f "$STATE_DIR/fan-method" ]] || return 0
+  local method
+  method=$(<"$STATE_DIR/fan-method")
+
+  case "$method" in
+    only-fans)
+      sudo only-fans off 2>/dev/null || remotemode_warn "only-fans off failed"
+      ;;
+    smc)
+      if command -v smc >/dev/null 2>&1; then
+        smc -k 'FS! ' -w 0000 >/dev/null 2>&1 || true
+        remotemode_log "SMC fans returned to automatic."
+      fi
+      ;;
+  esac
+
+  rm -f "$STATE_DIR/fan-method"
+}
+
+remotemode_build_summary() {
+  local ts br bf
+  if [[ -f "$STATE_DIR/tailscale-up-ok" ]]; then
+    ts="tailscale OK"
+  elif remotemode_tailscale_bin >/dev/null 2>&1; then
+    ts="tailscale not confirmed"
+  else
+    ts="tailscale unavailable"
+  fi
+
+  if [[ -f "$STATE_DIR/display-method" ]]; then
+    br="brightness 0"
+  else
+    br="brightness unchanged"
+  fi
+
+  if [[ -f "$STATE_DIR/fan-method" ]]; then
+    bf="fans max ($(<"$STATE_DIR/fan-method"))"
+  else
+    bf="fans system auto"
+  fi
+
+  printf 'Remote mode — %s; %s; %s.' "$ts" "$br" "$bf"
+}
+
+remotemode_start() {
+  touch "$STATE_DIR/remotemode"
+  remotemode_tailscale_up
+  remotemode_fans_max || return 1
+  remotemode_display_off || return 1
+  remotemode_log "$(remotemode_build_summary)"
+  return 0
+}
+
+remotemode_stop() {
+  [[ -f "$STATE_DIR/remotemode" ]] || return 0
+  remotemode_fans_restore
+  remotemode_display_restore
+  rm -f "$STATE_DIR/remotemode" "$STATE_DIR/tailscale-up-ok"
+}
+
+remotemode_status_line() {
+  [[ -f "$STATE_DIR/remotemode" ]] || return 0
+  local fan display ts
+  fan="unknown"
+  display="unknown"
+  ts="skipped"
+  [[ -f "$STATE_DIR/fan-method" ]] && fan=$(<"$STATE_DIR/fan-method")
+  [[ -f "$STATE_DIR/display-method" ]] && display=$(<"$STATE_DIR/display-method")
+  [[ -f "$STATE_DIR/tailscale-up-ok" ]] && ts="up"
+  echo "Remotemode: ON (tailscale=$ts, fans=$fan, display=$display)"
+}
+
+is_running() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid
+  pid=$(<"$PID_FILE")
+  kill -0 "$pid" 2>/dev/null
+}
+
+show_status() {
+  ensure_state_dir
+  echo "Power assertions (system):"
+  pmset -g assertions 2>/dev/null | sed -n '1,25p' || true
+  echo ""
+  if is_running; then
+    local pid flags
+    pid=$(<"$PID_FILE")
+    flags=""
+    [[ -f "$STATE_DIR/flags" ]] && flags=$(<"$STATE_DIR/flags")
+    echo "Session: ACTIVE (pid $pid) $flags"
+    ps -p "$pid" -o command= 2>/dev/null || echo "(process not found — stale pid file)"
+  else
+    echo "Session: inactive"
+    [[ -f "$PID_FILE" ]] && rm -f "$PID_FILE"
+  fi
+  if [[ -f "$STATE_DIR/liddown" ]]; then
+    echo "Liddown pmset: ON (stay-awake believes disablesleep=1 — clear with \"stay-awake stop\"; if that fails run: sudo pmset -a disablesleep 0)"
+  fi
+  remotemode_status_line || true
+}
+
+stop_session() {
+  ensure_state_dir
+  local stopped=0
+
+  if is_running; then
+    local pid
+    pid=$(<"$PID_FILE")
+    log "Stopping caffeinate (pid $pid)..."
+    kill "$pid" 2>/dev/null || true
+    sleep 0.3
+    kill -9 "$pid" 2>/dev/null || true
+    stopped=1
+  fi
+
+  remotemode_stop
+
+  if [[ -f "$STATE_DIR/liddown" ]]; then
+    log "Reverting pmset disablesleep..."
+    if sudo pmset -a disablesleep 0 2>/dev/null; then
+      rm -f "$STATE_DIR/liddown"
+      log "Liddown cleared (disablesleep reverted)."
+    else
+      echo "[$APP_NAME] ERROR: could not revert disablesleep — sleep may still be disabled system-wide." >&2
+      echo "[$APP_NAME] Fix manually: sudo pmset -a disablesleep 0" >&2
+      echo "[$APP_NAME] Leaving $STATE_DIR/liddown in place so status stays accurate." >&2
+    fi
+  fi
+
+  rm -f "$PID_FILE" "$STATE_DIR/flags" "$STATE_DIR/timer.pid" 2>/dev/null || true
+
+  if [[ "$stopped" == 1 ]]; then
+    log "Stopped."
+  else
+    log "No active session."
+  fi
+
+  if [[ -f "$STATE_DIR/liddown" ]]; then
+    echo "[$APP_NAME] NOTE: liddown marker still present — sleep may remain disabled until \"sudo pmset -a disablesleep 0\" succeeds." >&2
+  fi
+}
+
+start_liddown_pmset() {
+  log "Enabling pmset disablesleep (sudo required)..."
+  if ! sudo pmset -a disablesleep 1; then
+    echo "[$APP_NAME] Error: sudo pmset failed. Run manually: sudo pmset -a disablesleep 1" >&2
+    return 1
+  fi
+  touch "$STATE_DIR/liddown"
+  return 0
+}
+
+start_session() {
+  local liddown=0
+  local remotemode=0
+  local timeout=""
+  local caffeinate_flags="-dims"
+  QUIET=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -l|--liddown) liddown=1; shift ;;
+      -r|--remotemode) remotemode=1; liddown=1; shift ;;
+      -t|--time) timeout="${2:?--time requires seconds}"; shift 2 ;;
+      -q|--quiet) QUIET=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    esac
+  done
+
+  ensure_state_dir
+
+  if is_running; then
+    log "Already running (pid $(<"$PID_FILE")). Use 'stay-awake stop' first."
+    exit 1
+  fi
+
+  # Remotemode: allow display sleep; keep system awake
+  if [[ "$remotemode" == 1 ]]; then
+    caffeinate_flags="-ims"
+  fi
+
+  log "Starting caffeinate ($caffeinate_flags)..."
+  caffeinate $caffeinate_flags &
+  local pid=$!
+  echo "$pid" >"$PID_FILE"
+  echo "$caffeinate_flags" >"$STATE_DIR/flags"
+  echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") start pid=$pid liddown=$liddown remotemode=$remotemode" >>"$LOG_FILE"
+
+  if [[ "$liddown" == 1 ]]; then
+    if ! start_liddown_pmset; then
+      stop_session
+      exit 1
+    fi
+  fi
+
+  if [[ "$remotemode" == 1 ]]; then
+    if ! remotemode_start; then
+      stop_session
+      exit 1
+    fi
+  fi
+
+  if [[ -n "$timeout" ]]; then
+    log "Will auto-stop in ${timeout}s."
+    (
+      sleep "$timeout"
+      "$0" stop >/dev/null 2>&1 || true
+    ) &
+    echo $! >"$STATE_DIR/timer.pid"
+  fi
+
+  log "Awake. PID $pid — run 'stay-awake stop' when done."
+  if [[ "$remotemode" == 1 ]]; then
+    log "$(remotemode_build_summary)"
+  elif [[ "$liddown" == 0 ]]; then
+    log "Tip: if the Mac still sleeps when the lid closes, try: stay-awake start --liddown"
+  fi
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+
+  case "$cmd" in
+    start) start_session "$@" ;;
+    stop) QUIET=0; stop_session ;;
+    status) show_status ;;
+    toggle)
+      if is_running 2>/dev/null; then stop_session; else start_session "$@"; fi
+      ;;
+    -h|--help|help|"") usage ;;
+    -v|--version) echo "$APP_NAME $VERSION" ;;
+    *)
+      echo "Unknown command: $cmd" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
