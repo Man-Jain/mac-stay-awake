@@ -74,10 +74,32 @@ This enables:
 | Schedules / triggers | Yes | No (use `-t` for simple timer) |
 | Lid-closed / clamshell | Yes | Partial (`--liddown` + caffeinate) |
 
+## Mac App (`StayAwake.app`)
+
+A native SwiftUI menu bar & floating Control Center app (`StayAwake.app`) is included in [`StayAwakeApp/`](StayAwakeApp/).
+
+- **Menu bar + floating rounded HUD**: Sleek frosted-glass window with continuous rounded corners, live countdown badge, mode cards (`Standard`, `Lid-Down`, `Remote`), custom timer presets, live `pmset` & assertion diagnostics, and Launch at Login (`SMAppService`).
+- **Touch ID / Admin elevation**: `Lid-Down` and `Remote` modes prompt via the native macOS authentication dialog (`osascript` administrator privileges) when `sudo -n` is unavailable.
+- **CLI synced**: Reads and writes the same `~/.local/state/stay-awake/` state files as `bin/stay-awake`, so sessions started in the app or CLI stay in sync.
+
+### Build & Run the Mac App
+
+```bash
+./scripts/build-app.sh
+open build/StayAwake.app
+```
+
+To install into `/Applications`:
+
+```bash
+cp -R build/StayAwake.app /Applications/StayAwake.app
+```
+
 ## Files
 
-Everything lives in one script: `bin/stay-awake`.
-
+- `bin/stay-awake`: CLI script
+- `StayAwakeApp/`: Native SwiftUI macOS app package
+- `scripts/build-app.sh`: Builds `build/StayAwake.app` and generates `AppIcon.icns`
 - State: `~/.local/state/stay-awake/` (PID, logs)
 
 ## Uninstall
