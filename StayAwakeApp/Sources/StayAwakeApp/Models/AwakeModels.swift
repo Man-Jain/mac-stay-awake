@@ -1,4 +1,5 @@
 import Foundation
+import StayAwakeSMC
 import SwiftUI
 
 enum AwakeMode: String, CaseIterable, Identifiable, Codable {
@@ -65,6 +66,72 @@ enum AwakeMode: String, CaseIterable, Identifiable, Codable {
         case .liddown, .remotemode: return true
         }
     }
+
+    var supportsFanControl: Bool {
+        switch self {
+        case .standard: return false
+        case .liddown, .remotemode: return true
+        }
+    }
+}
+
+enum FanSpeedPreset: Equatable, Hashable, Identifiable {
+    case auto
+    case percent(Int)
+    case max
+    case custom
+
+    var id: String {
+        switch self {
+        case .auto: return "auto"
+        case .percent(let p): return "p_\(p)"
+        case .max: return "max"
+        case .custom: return "custom"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .percent(let p): return "\(p)%"
+        case .max: return "Max"
+        case .custom: return "Custom"
+        }
+    }
+
+    var storageValue: String {
+        switch self {
+        case .auto: return "auto"
+        case .percent(let p): return "percent:\(p)"
+        case .max: return "max"
+        case .custom: return "custom"
+        }
+    }
+
+    init(storageValue: String?) {
+        guard let storageValue else {
+            self = .auto
+            return
+        }
+        if storageValue == "max" {
+            self = .max
+        } else if storageValue == "custom" {
+            self = .custom
+        } else if storageValue.hasPrefix("percent:"),
+                  let p = Int(storageValue.dropFirst("percent:".count)) {
+            self = .percent(Swift.max(0, Swift.min(100, p)))
+        } else {
+            self = .auto
+        }
+    }
+
+    static let defaults: [FanSpeedPreset] = [
+        .auto,
+        .percent(50),
+        .percent(75),
+        .max,
+        .custom
+    ]
 }
 
 enum DurationPreset: Equatable, Hashable, Identifiable {
@@ -132,8 +199,10 @@ struct SystemDiagnostics: Equatable {
     var brightnessDimmed: Bool = false
     var currentBrightnessPercent: Int? = nil
 
-    var fanToolName: String? // "only-fans" or "smc"
+    var fanToolName: String? // "stay-awake-fan", "only-fans", or "smc"
     var fansForcedMax: Bool = false
+    var fanTargetLabel: String? = nil
+    var fanTelemetry: FanTelemetry = FanTelemetry()
 
     var caffeinatePID: Int32?
     var caffeinateFlags: String?

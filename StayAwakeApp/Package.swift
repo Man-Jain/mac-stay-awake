@@ -10,12 +10,32 @@ let package = Package(
         .executable(
             name: "StayAwake",
             targets: ["StayAwakeApp"]
+        ),
+        .executable(
+            name: "stay-awake-fan",
+            targets: ["StayAwakeFanHelper"]
         )
     ],
     targets: [
+        .target(
+            name: "StayAwakeSMC",
+            path: "Sources/StayAwakeSMC",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
+        ),
+        .executableTarget(
+            name: "StayAwakeFanHelper",
+            dependencies: ["StayAwakeSMC"],
+            path: "Sources/StayAwakeFanHelper"
+        ),
         .executableTarget(
             name: "StayAwakeApp",
-            path: "Sources/StayAwakeApp"
+            dependencies: ["StayAwakeSMC"],
+            path: "Sources/StayAwakeApp",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
         )
     ]
 )

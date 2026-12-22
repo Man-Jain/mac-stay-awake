@@ -1,5 +1,6 @@
 import Foundation
 import ServiceManagement
+import StayAwakeSMC
 import SwiftUI
 
 @MainActor
@@ -22,8 +23,14 @@ final class StayAwakeEngine: ObservableObject {
     @Published var lastRemoteSummary: String? = nil
     @Published var passwordlessReady: Bool = false
 
+    @Published var liddownFanPreset: FanSpeedPreset
+    @Published var liddownCustomFanPercent: Int
+    @Published var remotemodeFanPreset: FanSpeedPreset
+    @Published var remotemodeCustomFanPercent: Int
+
     // MARK: - Paths & Internals
     let stateDir: URL
+    private let installedFanHelperPath = "/usr/local/libexec/stay-awake-fan"
     private let brightnessController = DisplayBrightnessController()
     private var pollTimer: Timer?
     private var countdownTimer: Timer?
@@ -50,6 +57,19 @@ final class StayAwakeEngine: ObservableObject {
                 .appendingPathComponent(".local/state", isDirectory: true)
         }
         self.stateDir = baseDir.appendingPathComponent("stay-awake", isDirectory: true)
+
+        let defaults = UserDefaults.standard
+        self.liddownFanPreset = FanSpeedPreset(storageValue: defaults.string(forKey: "stayawake.liddownFanPreset"))
+        let savedLidCustom = defaults.object(forKey: "stayawake.liddownCustomFanPercent") as? Int
+        self.liddownCustomFanPercent = max(0, min(100, savedLidCustom ?? 60))
+
+        if let savedRemote = defaults.string(forKey: "stayawake.remotemodeFanPreset") {
+            self.remotemodeFanPreset = FanSpeedPreset(storageValue: savedRemote)
+        } else {
+            self.remotemodeFanPreset = .max
+        }
+        let savedRemoteCustom = defaults.object(forKey: "stayawake.remotemodeCustomFanPercent") as? Int
+        self.remotemodeCustomFanPercent = max(0, min(100, savedRemoteCustom ?? 85))
 
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         refreshLaunchAtLoginStatus()
@@ -227,6 +247,166 @@ final class StayAwakeEngine: ObservableObject {
         }
     }
 
+    // MARK: - Fan Control Settings
+    func fanPreset(for mode: AwakeMode) -> FanSpeedPreset {
+        switch mode {
+        case .liddown: return liddownFanPreset
+        case .remotemode: return remotemodeFanPreset
+        case .standard: return .auto
+        }
+    }
+
+    func customFanPercent(for mode: AwakeMode) -> Int {
+        switch mode {
+        case .liddown: return liddownCustomFanPercent
+        case .remotemode: return remotemodeCustomFanPercent
+        case .standard: return 60
+        }
+    }
+
+    func resolvedFanPercent(for mode: AwakeMode) -> Int? {
+        guard mode.supportsFanControl else { return nil }
+        switch fanPreset(for: mode) {
+        case .auto: return nil
+        case .percent(let p): return max(0, min(100, p))
+        case .max: return 100
+        case .custom: return max(0, min(100, customFanPercent(for: mode)))
+        }
+    }
+
+    func fanPresetSummary(for mode: AwakeMode) -> String {
+        switch fanPreset(for: mode) {
+        case .auto: return "System Auto"
+        case .percent(let p): return "\(p)%"
+        case .max: return "Max (100%)"
+        case .custom: return "Custom \(customFanPercent(for: mode))%"
+        }
+    }
+
+    func applyFanPreset(_ preset: FanSpeedPreset, for mode: AwakeMode) {
+        guard mode.supportsFanControl else { return }
+        let previousPreset = fanPreset(for: mode)
+        saveFanPreset(preset, for: mode)
+
+        if isActive && activeMode == mode {
+            Task {
+                let applied = await applyLiveFanSetting(for: mode)
+                if !applied {
+                    saveFanPreset(previousPreset, for: mode)
+                }
+            }
+        }
+    }
+
+    private func saveFanPreset(_ preset: FanSpeedPreset, for mode: AwakeMode) {
+        let defaults = UserDefaults.standard
+        switch mode {
+        case .liddown:
+            liddownFanPreset = preset
+            defaults.set(preset.storageValue, forKey: "stayawake.liddownFanPreset")
+        case .remotemode:
+            remotemodeFanPreset = preset
+            defaults.set(preset.storageValue, forKey: "stayawake.remotemodeFanPreset")
+        case .standard:
+            return
+        }
+    }
+
+    func setCustomFanPercent(_ percent: Int, for mode: AwakeMode, applyIfActive: Bool) {
+        guard mode.supportsFanControl else { return }
+        let clamped = max(0, min(100, percent))
+        let defaults = UserDefaults.standard
+        switch mode {
+        case .liddown:
+            liddownCustomFanPercent = clamped
+            defaults.set(clamped, forKey: "stayawake.liddownCustomFanPercent")
+        case .remotemode:
+            remotemodeCustomFanPercent = clamped
+            defaults.set(clamped, forKey: "stayawake.remotemodeCustomFanPercent")
+        case .standard:
+            return
+        }
+
+        if applyIfActive && isActive && activeMode == mode && fanPreset(for: mode) == .custom {
+            Task { _ = await applyLiveFanSetting(for: mode) }
+        }
+    }
+
+    @discardableResult
+    func applyLiveFanSetting(for mode: AwakeMode) async -> Bool {
+        guard !isBusy, mode.supportsFanControl else { return false }
+        isBusy = true
+        defer { isBusy = false }
+
+        let targetPercent = resolvedFanPercent(for: mode)
+        var succeeded = false
+
+        if let pct = targetPercent {
+            let telemetry = SMCClient.readTelemetry()
+            if let helper = findActiveFanHelperBinary() {
+                if telemetry.fanCount == 0 {
+                    showBanner(.warning("No controllable fans detected on this Mac."))
+                    return false
+                }
+                let args = (pct >= 100) ? [helper, "max"] : [helper, "percent", "\(pct)"]
+                let res = await runPrivilegedCommands([args])
+                if res.succeeded {
+                    let label = (pct >= 100) ? "Max" : "\(pct)%"
+                    writeStateFile("fan-method", content: "stay-awake-fan")
+                    writeStateFile("fan-target", content: label)
+                    showBanner(.info("Fan speed set to \(pct >= 100 ? "Max (100%)" : "\(pct)%")."))
+                    succeeded = true
+                } else if res.cancelled {
+                    showBanner(.info("Cancelled — click \"Enable Now\" for passwordless control."))
+                } else {
+                    showBanner(.error("Could not update fan speed: \(res.errorMessage)"))
+                }
+            } else if let onlyFans = findBinary("only-fans") {
+                let res = await runPrivilegedCommands([[onlyFans, "on"]])
+                if res.succeeded {
+                    writeStateFile("fan-method", content: "only-fans")
+                    writeStateFile("fan-target", content: "Max")
+                    showBanner(.info("Fans set to maximum (only-fans)."))
+                    succeeded = true
+                } else if !res.cancelled {
+                    showBanner(.error("Could not update fan speed: \(res.errorMessage)"))
+                }
+            } else if let smcBin = findBinary("smc"), await enableSMCFansMax(smcBin: smcBin) {
+                writeStateFile("fan-method", content: "smc")
+                writeStateFile("fan-target", content: "Max")
+                showBanner(.info("Fans set to maximum (smc)."))
+                succeeded = true
+            } else {
+                showBanner(.warning("Fan helper unavailable on this Mac."))
+            }
+        } else {
+            let method = readStateFile("fan-method")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var ok = true
+            if method == "only-fans", let onlyFans = findBinary("only-fans") {
+                let res = await runPrivilegedCommands([[onlyFans, "off"]])
+                ok = res.succeeded
+            } else if method == "smc", let smcBin = findBinary("smc") {
+                let res = await runShell(smcBin, args: ["-k", "FS! ", "-w", "0000"])
+                ok = (res.exitCode == 0)
+            } else if let helper = findActiveFanHelperBinary() {
+                let res = await runPrivilegedCommands([[helper, "auto"]])
+                ok = res.succeeded
+            }
+
+            if ok {
+                removeStateFile("fan-method")
+                removeStateFile("fan-target")
+                showBanner(.info("Fans returned to system auto."))
+                succeeded = true
+            } else {
+                showBanner(.warning("Could not reset fans to auto."))
+            }
+        }
+
+        await refreshAll(force: true)
+        return succeeded
+    }
+
     func startSession(mode: AwakeMode, durationSeconds: Int?) async {
         guard !isBusy else { return }
         isBusy = true
@@ -240,20 +420,36 @@ final class StayAwakeEngine: ObservableObject {
             return
         }
 
-        // 1. Elevated actions FIRST (pmset disablesleep 1 + optional only-fans on)
+        // 1. Elevated actions FIRST (pmset disablesleep 1 + optional fan control)
         //    Skip pmset elevation if SleepDisabled is already 1!
-        var usingOnlyFans = false
+        var fanMethodUsed: String? = nil
+        var fanTargetLabel: String? = nil
+        let targetFanPercent = resolvedFanPercent(for: mode)
+
         if mode == .liddown || mode == .remotemode {
             let alreadyDisabled = await isSleepCurrentlyDisabled()
-            let onlyFansPath = (mode == .remotemode) ? findBinary("only-fans") : nil
             var commandsToRun: [[String]] = []
 
             if !alreadyDisabled {
                 commandsToRun.append(["/usr/bin/pmset", "-a", "disablesleep", "1"])
             }
-            if let onlyFans = onlyFansPath {
-                commandsToRun.append([onlyFans, "on"])
-                usingOnlyFans = true
+
+            if let pct = targetFanPercent {
+                let telemetry = SMCClient.readTelemetry()
+                if let helper = findActiveFanHelperBinary(), telemetry.fanCount > 0 {
+                    if pct >= 100 {
+                        commandsToRun.append([helper, "max"])
+                        fanTargetLabel = "Max"
+                    } else {
+                        commandsToRun.append([helper, "percent", "\(pct)"])
+                        fanTargetLabel = "\(pct)%"
+                    }
+                    fanMethodUsed = "stay-awake-fan"
+                } else if let onlyFans = findBinary("only-fans") {
+                    commandsToRun.append([onlyFans, "on"])
+                    fanMethodUsed = "only-fans"
+                    fanTargetLabel = "Max"
+                }
             }
 
             if !commandsToRun.isEmpty {
@@ -262,7 +458,7 @@ final class StayAwakeEngine: ObservableObject {
                     if privResult.cancelled {
                         showBanner(.info("Administrator authentication cancelled."))
                     } else {
-                        showBanner(.error("Could not enable lid-down sleep lock: \(privResult.errorMessage)"))
+                        showBanner(.error("Could not enable \(mode.title): \(privResult.errorMessage)"))
                     }
                     await refreshAll(force: true)
                     return
@@ -270,8 +466,14 @@ final class StayAwakeEngine: ObservableObject {
             }
 
             writeStateFile("liddown", content: "")
-            if usingOnlyFans {
-                writeStateFile("fan-method", content: "only-fans")
+            if let fanMethodUsed {
+                writeStateFile("fan-method", content: fanMethodUsed)
+                if let fanTargetLabel {
+                    writeStateFile("fan-target", content: fanTargetLabel)
+                }
+            } else {
+                removeStateFile("fan-method")
+                removeStateFile("fan-target")
             }
         }
 
@@ -299,10 +501,14 @@ final class StayAwakeEngine: ObservableObject {
         let remoteFlag = (mode == .remotemode) ? 1 : 0
         appendLog(pid: pid, liddown: liddownFlag, remotemode: remoteFlag)
 
-        // 3. Remote mode non-root sub-steps (Tailscale, SMC fans, native DisplayServices dimming)
+        // 3. Remote mode non-root sub-steps (Tailscale, SMC CLI fallback fans, native DisplayServices dimming)
         if mode == .remotemode {
             writeStateFile("remotemode", content: "")
-            await startRemoteModeExtras(alreadyHandledOnlyFans: usingOnlyFans)
+            await startRemoteModeExtras(
+                fanMethodUsed: fanMethodUsed,
+                fanTargetLabel: fanTargetLabel,
+                targetFanPercent: targetFanPercent
+            )
         }
 
         // 4. Timer setup
@@ -356,21 +562,26 @@ final class StayAwakeEngine: ObservableObject {
             kill(timerPID, SIGTERM)
         }
 
-        // 2. Restore remote mode display & SMC fans (non-privileged)
+        // 2. Restore remote mode display & non-privileged SMC CLI fans
         if fileExists("remotemode") {
             await restoreRemoteDisplay()
-            if readStateFile("fan-method") == "smc", let smcBin = findBinary("smc") {
-                _ = await runShell(smcBin, args: ["-k", "FS! ", "-w", "0000"])
-                removeStateFile("fan-method")
-            }
+        }
+        let activeFanMethod = readStateFile("fan-method")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if activeFanMethod == "smc", let smcBin = findBinary("smc") {
+            _ = await runShell(smcBin, args: ["-k", "FS! ", "-w", "0000"])
+            removeStateFile("fan-method")
+            removeStateFile("fan-target")
         }
 
-        // 3. Privileged reverts: only-fans off + pmset disablesleep 0 (only if needed!)
+        // 3. Privileged reverts: fan auto + pmset disablesleep 0 (only if needed!)
         let needsLiddownRevert = fileExists("liddown")
-        let needsOnlyFansOff = fileExists("remotemode") && readStateFile("fan-method") == "only-fans"
+        let needsOnlyFansOff = (activeFanMethod == "only-fans")
+        let needsHelperAuto = (activeFanMethod == "stay-awake-fan")
 
         var revertCommands: [[String]] = []
-        if needsOnlyFansOff, let onlyFans = findBinary("only-fans") {
+        if needsHelperAuto, let helper = findActiveFanHelperBinary() {
+            revertCommands.append([helper, "auto"])
+        } else if needsOnlyFansOff, let onlyFans = findBinary("only-fans") {
             revertCommands.append([onlyFans, "off"])
         }
         if needsLiddownRevert {
@@ -385,9 +596,12 @@ final class StayAwakeEngine: ObservableObject {
             let privResult = await runPrivilegedCommands(revertCommands)
             if privResult.succeeded {
                 if needsLiddownRevert { removeStateFile("liddown") }
-                if needsOnlyFansOff { removeStateFile("fan-method") }
+                if needsOnlyFansOff || needsHelperAuto {
+                    removeStateFile("fan-method")
+                    removeStateFile("fan-target")
+                }
             } else {
-                showBanner(.error("Could not revert pmset disablesleep — marker kept. Run: sudo pmset -a disablesleep 0"))
+                showBanner(.error("Could not revert privileged settings — marker kept. Run: sudo pmset -a disablesleep 0"))
             }
         }
 
@@ -452,6 +666,13 @@ final class StayAwakeEngine: ObservableObject {
             "/usr/bin/pmset -a disablesleep 0",
             "/usr/bin/pmset -a disablesleep 1"
         ]
+
+        let bundledHelper = findBundledFanHelperBinary()
+        if bundledHelper != nil {
+            allowed.append("\(installedFanHelperPath) auto")
+            allowed.append("\(installedFanHelperPath) max")
+            allowed.append("\(installedFanHelperPath) percent *")
+        }
         if let onlyFans = findBinary("only-fans") {
             allowed.append("\(onlyFans) on")
             allowed.append("\(onlyFans) off")
@@ -470,11 +691,19 @@ final class StayAwakeEngine: ObservableObject {
         }
         defer { try? FileManager.default.removeItem(atPath: tmpFile) }
 
-        let cmd = "/usr/sbin/visudo -cf \(shellQuote(tmpFile)) && /usr/bin/install -o root -g wheel -m 0440 \(shellQuote(tmpFile)) \(targetFile)"
+        var steps: [String] = []
+        if let bundledHelper {
+            steps.append("/bin/mkdir -p -m 0755 '/usr/local/libexec'")
+            steps.append("/usr/bin/install -o root -g wheel -m 0755 \(shellQuote(bundledHelper)) \(shellQuote(installedFanHelperPath))")
+        }
+        steps.append("/usr/sbin/visudo -cf \(shellQuote(tmpFile))")
+        steps.append("/usr/bin/install -o root -g wheel -m 0440 \(shellQuote(tmpFile)) \(targetFile)")
+
+        let cmd = steps.joined(separator: " && ")
         let result = await runOsascriptElevated(cmd)
         if result.succeeded {
             await refreshPasswordlessStatus()
-            showBanner(.info("Passwordless Lid-Down enabled — no more password prompts!"))
+            showBanner(.info("Passwordless Lid-Down & fan control enabled — no more prompts!"))
         } else if result.cancelled {
             showBanner(.info("One-time setup cancelled."))
         } else {
@@ -501,7 +730,11 @@ final class StayAwakeEngine: ObservableObject {
     }
 
     // MARK: - Remote Mode Helpers
-    private func startRemoteModeExtras(alreadyHandledOnlyFans: Bool) async {
+    private func startRemoteModeExtras(
+        fanMethodUsed: String?,
+        fanTargetLabel: String?,
+        targetFanPercent: Int?
+    ) async {
         var tsPart = "tailscale unavailable"
         if let tsBin = findTailscaleBinary() {
             let statusRes = await runShell(tsBin, args: ["status", "--json"])
@@ -521,11 +754,12 @@ final class StayAwakeEngine: ObservableObject {
         }
 
         var fanPart = "fans system auto"
-        if alreadyHandledOnlyFans {
-            fanPart = "fans max (only-fans)"
-        } else if let smcBin = findBinary("smc") {
+        if let fanMethodUsed {
+            fanPart = "fans \(fanTargetLabel ?? fanMethodUsed)"
+        } else if targetFanPercent != nil, let smcBin = findBinary("smc") {
             if await enableSMCFansMax(smcBin: smcBin) {
                 writeStateFile("fan-method", content: "smc")
+                writeStateFile("fan-target", content: "Max")
                 fanPart = "fans max (smc)"
             }
         }
@@ -613,18 +847,24 @@ final class StayAwakeEngine: ObservableObject {
         let hasLiddown = fileExists("liddown")
         let hasRemotemode = fileExists("remotemode")
 
+        let wasActive = isActive
         let detectedActive = (runningPID != nil)
         if detectedActive != isActive {
             isActive = detectedActive
         }
 
         if detectedActive {
+            let detectedMode: AwakeMode
             if hasRemotemode {
-                activeMode = .remotemode
+                detectedMode = .remotemode
             } else if hasLiddown {
-                activeMode = .liddown
+                detectedMode = .liddown
             } else {
-                activeMode = .standard
+                detectedMode = .standard
+            }
+            activeMode = detectedMode
+            if !wasActive {
+                selectedMode = detectedMode
             }
 
             // Sync timer from CLI or saved end date
@@ -653,13 +893,16 @@ final class StayAwakeEngine: ObservableObject {
             totalTimerSeconds = nil
         }
 
-        // Gather real system pmset & binary diagnostics in background
+        // Gather real system pmset, SMC fan & binary diagnostics in background
         let tsPath = findTailscaleBinary()
         let brPath = findBinary("brightness")
-        let fanTool = findBinary("only-fans") != nil ? "only-fans" : (findBinary("smc") != nil ? "smc" : nil)
+        let fanHelper = findActiveFanHelperBinary()
+        let fanTool = (fanHelper != nil) ? "stay-awake-fan" : (findBinary("only-fans") != nil ? "only-fans" : (findBinary("smc") != nil ? "smc" : nil))
         let tsConfirmed = fileExists("tailscale-up-ok")
         let displayDimmed = fileExists("display-method")
         let fanMethod = readStateFile("fan-method")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fanTarget = readStateFile("fan-target")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let smcTelemetry = SMCClient.readTelemetry()
 
         let pmsetG = await runShell("/usr/bin/pmset", args: ["-g"])
         let pmsetA = await runShell("/usr/bin/pmset", args: ["-g", "assertions"])
@@ -681,7 +924,9 @@ final class StayAwakeEngine: ObservableObject {
         }
 
         diag.fanToolName = fanTool
-        diag.fansForcedMax = (fanMethod != nil && !fanMethod!.isEmpty)
+        diag.fansForcedMax = ((fanMethod != nil && !fanMethod!.isEmpty) || smcTelemetry.isAnyManual)
+        diag.fanTargetLabel = fanTarget
+        diag.fanTelemetry = smcTelemetry
 
         // Parse SleepDisabled from pmset -g
         for line in pmsetG.stdout.components(separatedBy: .newlines) {
@@ -769,8 +1014,22 @@ final class StayAwakeEngine: ObservableObject {
     }
 
     private func refreshPasswordlessStatus() async {
-        let res = await runShell("/usr/bin/sudo", args: ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "1"])
-        passwordlessReady = (res.exitCode == 0)
+        let pmsetRes = await runShell("/usr/bin/sudo", args: ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "1"])
+        guard pmsetRes.exitCode == 0 else {
+            passwordlessReady = false
+            return
+        }
+
+        if findBundledFanHelperBinary() != nil {
+            guard FileManager.default.isExecutableFile(atPath: installedFanHelperPath) else {
+                passwordlessReady = false
+                return
+            }
+            let fanRes = await runShell("/usr/bin/sudo", args: ["-n", "-l", installedFanHelperPath, "percent", "50"])
+            passwordlessReady = (fanRes.exitCode == 0)
+        } else {
+            passwordlessReady = true
+        }
     }
 
     private func runPrivilegedCommands(_ commands: [[String]]) async -> PrivilegedResult {
@@ -848,6 +1107,32 @@ final class StayAwakeEngine: ObservableObject {
         }
     }
 
+    private func findBundledFanHelperBinary() -> String? {
+        let fm = FileManager.default
+        let helpersPath = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/stay-awake-fan")
+            .path
+        if fm.isExecutableFile(atPath: helpersPath) {
+            return helpersPath
+        }
+        if let siblingPath = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("stay-awake-fan")
+            .path,
+           fm.isExecutableFile(atPath: siblingPath) {
+            return siblingPath
+        }
+        return nil
+    }
+
+    private func findActiveFanHelperBinary() -> String? {
+        let fm = FileManager.default
+        if fm.isExecutableFile(atPath: installedFanHelperPath) {
+            return installedFanHelperPath
+        }
+        return findBundledFanHelperBinary()
+    }
+
     private func findBinary(_ name: String) -> String? {
         let fm = FileManager.default
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
@@ -884,6 +1169,19 @@ final class StayAwakeEngine: ObservableObject {
 
     // MARK: - State File Helpers
     private func ensureStateDir() {
+        let defaults = UserDefaults.standard
+        self.liddownFanPreset = FanSpeedPreset(storageValue: defaults.string(forKey: "stayawake.liddownFanPreset"))
+        let savedLidCustom = defaults.object(forKey: "stayawake.liddownCustomFanPercent") as? Int
+        self.liddownCustomFanPercent = max(0, min(100, savedLidCustom ?? 60))
+
+        if let savedRemote = defaults.string(forKey: "stayawake.remotemodeFanPreset") {
+            self.remotemodeFanPreset = FanSpeedPreset(storageValue: savedRemote)
+        } else {
+            self.remotemodeFanPreset = .max
+        }
+        let savedRemoteCustom = defaults.object(forKey: "stayawake.remotemodeCustomFanPercent") as? Int
+        self.remotemodeCustomFanPercent = max(0, min(100, savedRemoteCustom ?? 85))
+
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
     }
 

@@ -41,6 +41,11 @@ struct ControlCenterView: View {
 
                 ModeSelectorView(engine: engine)
 
+                if (engine.isActive ? engine.activeMode : engine.selectedMode).supportsFanControl {
+                    FanControlView(engine: engine)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
                 DurationPickerView(engine: engine)
 
                 DiagnosticsDrawerView(engine: engine)
@@ -77,6 +82,7 @@ struct ControlCenterView: View {
                 .allowsHitTesting(false)
         )
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: engine.isActive)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: engine.selectedMode)
         .animation(.spring(response: 0.30, dampingFraction: 0.84), value: engine.statusBanner)
     }
 

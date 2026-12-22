@@ -96,6 +96,26 @@ struct DiagnosticsDrawerView: View {
                         .padding(.horizontal, 10)
 
                     VStack(alignment: .leading, spacing: 8) {
+                        if !diag.fanTelemetry.fans.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("Fans:")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.secondary)
+                                ForEach(diag.fanTelemetry.fans, id: \.index) { fan in
+                                    Text("F\(fan.index) \(fan.actualRPM)/\(fan.maxRPM) rpm")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(fan.isManual ? engine.displayAccentColor : .secondary)
+                                }
+                                if let temp = diag.fanTelemetry.cpuTempCelsius {
+                                    Spacer()
+                                    Text("\(temp)°C")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Divider().opacity(0.35)
+                        }
+
                         if !diag.assertionsSummary.isEmpty {
                             Text(diag.assertionsSummary)
                                 .font(.system(size: 9.5, design: .monospaced))
@@ -160,16 +180,22 @@ struct DiagnosticsDrawerView: View {
 
     private var coolingDisplayLabel: String {
         let pctStr = diag.currentBrightnessPercent.map { "\($0)%" }
-        if diag.fansForcedMax && diag.brightnessDimmed { return "Max • 0%" }
-        if diag.fansForcedMax { return "Fans Max" }
-        if diag.brightnessDimmed { return "Dimmed (0%)" }
-        if let fan = diag.fanToolName {
-            return pctStr.map { "\(fan) • \($0)" } ?? "Ready (\(fan))"
+        let fanPart: String
+        if let avgRPM = diag.fanTelemetry.averageRPM {
+            fanPart = "\(avgRPM) rpm"
+        } else if diag.fansForcedMax {
+            fanPart = diag.fanTargetLabel ?? "Manual"
+        } else {
+            fanPart = "Auto"
+        }
+
+        if diag.brightnessDimmed {
+            return "\(fanPart) • 0%"
         }
         if let pctStr {
-            return "Auto • \(pctStr)"
+            return "\(fanPart) • \(pctStr)"
         }
-        return "System Auto"
+        return fanPart
     }
 }
 

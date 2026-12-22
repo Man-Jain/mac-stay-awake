@@ -11,7 +11,7 @@ struct ModeSelectorView: View {
                     .tracking(0.8)
                     .foregroundStyle(.secondary)
                 Spacer()
-                if engine.selectedMode.requiresAdminPrivileges {
+                if engine.selectedMode.requiresAdminPrivileges || engine.activeMode.requiresAdminPrivileges || !engine.passwordlessReady {
                     if engine.passwordlessReady {
                         Label("Passwordless Ready", systemImage: "checkmark.shield.fill")
                             .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -24,12 +24,12 @@ struct ModeSelectorView: View {
                                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(engine.selectedMode.accentColor.opacity(0.16)))
-                                .foregroundStyle(engine.selectedMode.accentColor)
+                                .background(Capsule().fill(engine.displayAccentColor.opacity(0.16)))
+                                .foregroundStyle(engine.displayAccentColor)
                         }
                         .buttonStyle(.plain)
                         .disabled(engine.isBusy)
-                        .help("Configure /etc/sudoers.d/stay-awake once so Lid-Down and Remote mode never ask for your password again.")
+                        .help("Install stay-awake-fan and update /etc/sudoers.d/stay-awake once so Lid-Down, Remote, and Fan Control never ask for your password again.")
                     }
                 }
             }
